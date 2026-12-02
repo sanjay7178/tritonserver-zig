@@ -11,8 +11,8 @@ zig build tensorrt-test -Doptimize=ReleaseSafe \
   -Dtensorrt-test-artifacts=/path/to/tensorrt-artifacts
 ```
 
-The fixture layout matches a prepared benchmark run with width 512 and
-explicit batches 1 and 8.
+Generate the fixtures with the [benchmark's `--prepare-only` option](../../../tools/experiments/tensorrt_graphs/README.md#reproduce),
+using width 512 and batch sizes 1 and 8.
 
 ```text
 tensorrt-artifacts/
@@ -37,5 +37,4 @@ share the plan.
 
 The test binary verifies output shapes and values, Triton execution counters,
 and successful `cudaGraphLaunch` calls from the TensorRT backend. It expects
-four launches per graph-enabled case and zero per graph-disabled case. The
-tests use Zig's test runner and run manually.
+four launches per graph-enabled case and zero per graph-disabled case.

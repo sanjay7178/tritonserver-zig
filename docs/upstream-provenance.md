@@ -19,8 +19,9 @@ This index maps upstream fixes to the Zig boundary that needs review.
 
 The gitlink, [package manifest](../build.zig.zon), and
 [CI workflow](../.github/workflows/ci.yml) are the executable sources of these
-pins. The upstream `server` repository is an architectural reference only;
-no server/frontend source is vendored or ported by this PR.
+pins for the CPU runtime. The [native gRPC build](../tools/build/build_grpc_frontend.sh)
+separately pins the NVIDIA server, common, and third-party sources used by the
+optional frontend.
 
 ## Symbol map
 
@@ -102,13 +103,13 @@ CPU outputs; the inference integration tests exercise the vendored backend.
 
 ## Native build configuration
 
-[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) contains the full
-bootstrap commands; these are the flags that define this PR's CPU boundary:
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) contains the bootstrap
+commands and build flags for the CPU runtime.
 
 - Protobuf and RE2: Release, position-independent static libraries, native tests off; Protobuf zlib support off.
 - Core: Release, `TRITON_VERSION=0.0.0`, logging on; GPU, Mali GPU, metrics (including CPU/GPU metrics), stats, tracing, NVTX, ensemble, GCS, S3 and Azure storage off. The pinned common checkout supplies dependencies; Python protobuf generation is off. CI installs the `triton-core` target's `libtritonserver.so`.
 - Backend utilities: Release, position-independent code, `TRITON_CORE_HEADERS_ONLY=ON`, GPU/stats off, common protobuf/Python generation off; core headers and common sources come from the pins above.
-- Zig: translates `core/include/triton/core/tritonserver.h`, links and sets an rpath to `core/build/install/lib`; CI builds/tests Debug and ReleaseSafe and runs the three demos.
+- Zig: translates the core and backend headers through `src/core/bindings/triton.h`, then links against `core/build/install/lib` with a matching rpath. CI tests Debug and ReleaseSafe and runs the CPU demos.
 
 ## Updating NVIDIA dependencies
 

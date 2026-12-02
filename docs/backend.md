@@ -1,8 +1,7 @@
 # Zig-native backend plugins
 
-Phase 5 produces a real Triton backend shared library written in Zig. The CPU
-plugin uses libc and the public Triton C API; it does not use the C++ backend
-utilities. The licensed C++ minimal backend remains an independent reference.
+The Zig pass-through backend builds as a Triton shared library using libc and
+the public Triton C API. The licensed C++ minimal backend is a separate fixture.
 
 ## Build and run
 
@@ -87,9 +86,8 @@ changing that selection.
 
 The SDK and example omit native request and batch statistics. The CI runtime
 has statistics and metrics disabled, so the CPU tests validate outputs and
-ownership. For stats-enabled deployments, a future integration needs distinct
-input, compute, and output timing boundaries and must report request statistics
-before `RELEASE_ALL`. Client-side benchmark latency is a separate measurement.
+ownership. Backends that report statistics must record distinct input, compute, and
+output timing boundaries and report request statistics before `RELEASE_ALL`. Client-side benchmark latency is a separate measurement.
 See the reporting API in the [pinned backend header][core-header].
 
 [core-header]: https://github.com/triton-inference-server/core/blob/eaff04d5d77eb1c32e98c573c90fb78b363c88c0/include/triton/core/tritonbackend.h
@@ -132,7 +130,7 @@ The allocator's actual returned memory type controls the copy operation.
 
 [cuda-sync]: https://docs.nvidia.com/cuda/archive/12.0.1/cuda-runtime-api/api-sync-behavior.html
 
-The current Triton build has native GPU support disabled. CUDA fixtures use
+The CI build of Triton core has native GPU support disabled. CUDA fixtures use
 `KIND_CPU` with application-owned CUDA allocations and explicit backend copies;
 this does not enable `KIND_GPU` instances or Triton's GPU memory pools. Existing
 typed `Request`, `InferenceResponse` and `Scheduler` APIs continue to own CPU

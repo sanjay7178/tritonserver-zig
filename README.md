@@ -1,27 +1,13 @@
 # Triton Server Zig
 
-Zig bindings and server/model repository wrappers for the Triton Inference
-Server C API. Phases 1–3 of `triton_zig_roadmap.pdf` are implemented: manage
-a server, load a real repository, inspect metadata, and run asynchronous inference
-with owned, typed tensor results. Phase 4 adds bounded software batching and
-worker scheduling, with CPU demonstrations and a comparison benchmark. Optional
-GPU experiments verify CUDA execution and numerical results on this machine;
-throughput and utilization remain workload-specific measurements.
-Phase 5 adds a Zig-native pass-through plugin, backend-author helpers and
-optional CUDA-resident tensor copies. See [backend plugins](docs/backend.md).
-
-## Project layout
-
-The reusable library lives in `src/core`, the reference backend example in
-`src/backend`, and the standalone CLI, argument parsing, output and signal
-handling in `src/server`. These boundaries follow NVIDIA Triton's core, backend
-and server repositories. `src/root.zig` keeps the public API stable.
-Unit/integration tests are grouped under
-`src/tests`, their inputs under `tests/fixtures`, and build helpers under
-`tools/build`. The existing upstream `core/` submodule is separate.
+Use Zig to run NVIDIA Triton Inference Server in-process, inspect loaded models,
+and submit typed inference requests through its C API. The package also provides
+a software batching scheduler and an SDK for writing Triton backend plugins in
+Zig. The standalone executable can serve Triton clients over gRPC.
 
 See [architecture and ownership](docs/architecture.md) for the source tree and
-its relationship to NVIDIA Triton's backend/core/server separation.
+[upstream provenance](docs/upstream-provenance.md) for the C API contracts and
+native dependency versions.
 
 ## Requirements
 
@@ -55,7 +41,7 @@ requires `live=true`, explicitly stops the server, checks resource deletion,
 and exits successfully. `just run` stays alive until Ctrl-C/SIGINT or SIGTERM;
 the signal handler requests shutdown and the main thread performs cleanup.
 
-The starter creates `.tritonserver-zig-sample-model-repository` if needed.
+The CLI creates `.tritonserver-zig-sample-model-repository` if needed.
 To choose an existing repository:
 
 ```sh
@@ -72,25 +58,12 @@ This is an embedded C API server with an optional software scheduler.
 An optional [native gRPC frontend](docs/grpc.md) serves Triton clients from
 the same Zig process.
 
-## Zig-native backend
-
-`just backend` builds `libtriton_zig_passthrough.so` into
-`zig-out/backends/zig_passthrough/`. `just backend-demo` loads it in real Triton
-and checks pass-through inference. These commands require Triton's C headers
-and shared library, but no C++ backend utilities or CUDA installation.
-
-`just backend-cuda-test` explicitly builds a separate CUDA variant and checks
-real CPU/pinned/device input and output buffers on local device 0. It requires
-CUDA development headers, shared `cudart` and a working NVIDIA driver. GPU tests
-remain local; CI runs the CPU plugin and regression suite. Existing typed
-request/response and scheduler APIs retain their CPU buffer ownership rules.
-
-## Phase 2 CPU demo
+## CPU model repository demo
 
 `just demo` compiles the existing upstream C++ minimal backend, loads
 `tests/fixtures/models`, lists both models, and shuts down. No model download,
-Python runtime, or GPU is required. The backend returns input values unchanged;
-Phase 2 only loads models and inspects their metadata.
+Python runtime, or GPU is required. Use `just infer-demo` to send INT32 inputs
+and check the returned values.
 
 Expected model information:
 
@@ -115,21 +88,11 @@ build this backend; `just build` and `just smoke` do not require it.
 backend utility headers/libraries used by this demo. For a clean Ubuntu 24.04
 setup, [the CI workflow](.github/workflows/ci.yml) includes the full CPU build:
 pinned Protobuf, RE2, Triton common and backend sources, plus the checked-out
-core revision. Its native build does not require the local protobuf
-compatibility changes.
+core revision.
 
-## Continuous integration
-
-[CI](.github/workflows/ci.yml) runs on pull requests, pushes to `main`, merge
-queues and manual dispatch. One Linux job checks formatting and shell syntax,
-builds and tests Debug and ReleaseSafe, then checks startup, model loading and
-real CPU inference. Scheduler tests and a short batching benchmark also exercise
-the Phase 4 CPU path. The pinned Zig toolchain and installed native dependencies
-are cached. Dependency versions and upstream sources are part of the cache key;
-the native recipe version is bumped when its build flags change.
-
-CI runs only on GitHub-hosted CPU runners. GPU verification and benchmarks
-are run locally with the optional tools documented below.
+CI builds and tests Debug and ReleaseSafe on Linux CPU runners. It also checks
+formatting, shell syntax, server startup, CPU inference, backend loading, and
+batching. GPU tests run separately on a compatible host.
 
 ## Server and repository API
 
@@ -190,13 +153,13 @@ try t.check(t.c.TRITONSERVER_ServerIsLive(server, &live));
 ```
 
 - The pinned Zig toolchain replaces `@cImport` with the `translate-c` package.
-  `build.zig` translates the original header directly; handwritten glue or a
-  manually maintained copy of the C declarations is unnecessary.
+  `build.zig` translates the Triton headers through `src/core/bindings/triton.h`,
+  which supplies C type aliases and checks backend callback signatures.
 - Triton handles remain opaque. Their layout belongs to Triton; use the C API
   to access them and pair each successful `New` with its documented `Delete`.
 - `check` consumes a returned C error: null means success, and each non-null
   error is mapped to a Zig error and deleted. Borrowed error messages must be
-  read or copied before calling it. The starter prints C error details first.
+  read or copied before calling it. The CLI prints C error details first.
 - `DataType` and `MemoryType` use the imported C enum representation. Use
   `@backingInt` when passing them to the raw API with this Zig toolchain.
 - C strings must be sentinel terminated (`[:0]const u8` for borrowed Zig
@@ -206,61 +169,25 @@ try t.check(t.c.TRITONSERVER_ServerIsLive(server, &live));
   search path to both consumers and tests. The runtime API major version must
   match the header's major version, with a minor version at least as recent.
 
-`just test` checks the linked API version, all eight error mappings, tensor
-and memory enums through the real C functions, invalid-option errors, a server
-lifecycle with an isolated empty repository, and C callback types with opaque
-context. The callback test invokes a callback through its imported C function
-pointer type; Phase 3 integration tests additionally exercise actual asynchronous
-inference callback delivery and request/response ownership.
+## Inference, scheduling, and backend plugins
 
+- The inference API copies request inputs and returns owned output tensors.
+  `just infer-demo` exercises synchronous and asynchronous inference with both
+  CPU demo models. See [inference API and ownership](docs/inference.md).
+- `Scheduler` groups compatible requests, dispatches them on worker threads,
+  and returns an independently owned response to each caller. The server must
+  outlive its scheduler. See [scheduler configuration and benchmarks](docs/scheduler.md).
+- `just backend` builds the Zig pass-through plugin, and `just backend-demo`
+  loads it in Triton. To verify CPU, pinned, and device copies on a GPU, run
+  `just backend-cuda-test`. See [backend authoring and CUDA requirements](docs/backend.md).
 
-Phase 2 tests also cover allocator-failure cleanup, repository discovery and
-version sorting, malformed JSON, dynamic shapes, model load failures, polling
-new models with multiple versions, and metadata snapshots surviving server
-shutdown. Expected negative tests may emit Triton's model-load error logs.
+## GPU validation and benchmarks
 
-## Phase 3 inference
-
-Run `just infer-demo` to send real INT32 tensors to both CPU demo models and
-verify decoded `OUT0` values against the inputs. It exercises `inferSync` and
-`inferAsync`/`PendingInference.wait`, then releases requests and shuts down.
-
-The library exports `Request`, `PendingInference`, `InferenceResponse` and
-`OutputTensor`. Inputs are copied; output snapshots are independently owned.
-One-to-one models and fixed-width CPU tensors are supported in this phase.
-See [inference API, ownership and errors](docs/inference.md) for examples,
-concurrency/lifetime rules, test coverage and the pinned-runtime error contract.
-
-## Phase 4 scheduling and benchmarking
-
-`Scheduler` combines compatible queued requests into one native inference,
-dispatches batches across worker threads, and returns an owned response to each
-caller. Queue capacity, maximum batch samples and maximum batching delay are
-configurable. `InputTensor.fromSlice` accepts borrowed fixed-width data;
-submission copies it before returning. The server must outlive its scheduler.
-
-```sh
-just scheduler-demo
-just scheduler-bench
-```
-
-The demo verifies distinct callers' values and observes merged batches through
-a test backend. The release benchmark compares batch size 1/wait 0 against
-batch size 8/wait 5 ms, using the same workload, worker count and concurrency.
-Its JSON report includes samples per second, p50/p95/p99 end-to-end latency,
-mean queue latency, mean batch samples and dispatch count. A CPU pass-through
-model may not benefit from batching; a short CI smoke run makes no speed claim.
-
-For a real model, specify its repository, backend directory, name, version and
-a JSON tensor workload. Optional `--gpu-index 0` measures device utilization
-with `nvidia-smi`; requested GPU query failures are errors. The report separates
-observed device-level thresholds from verified GPU execution and correctness.
-See [scheduler API, ownership and benchmark methodology](docs/scheduler.md)
-for complete commands, input format, limitations and GPU validation guidance.
-The [optional GPU experiments](docs/scheduler.md#optional-gpu-experiments) include
-real CUDA/cuBLAS and ONNX Runtime workloads, numerical verification and recorded
-hardware results. Their dependencies and generated weights stay outside CPU CI.
-The [manual TensorRT GPU tests](tests/fixtures/tensorrt/README.md) verify native
-plan inference and CUDA Graph replay through the embedded Zig wrapper.
-The [Python gRPC benchmarks](docs/grpc.md#set-up-the-build-environment-with-nix)
-compare Zig and stock Triton on the same TensorRT plan and YOLOv8n video pipeline.
+- The [scheduler experiments](docs/scheduler.md#optional-gpu-experiments)
+  compare batching on CUDA/cuBLAS and ONNX Runtime workloads with reference
+  outputs and measured GPU utilization.
+- The [TensorRT integration tests](tests/fixtures/tensorrt/README.md) check plan
+  inference and CUDA Graph replay through the embedded Zig server.
+- The [Nix benchmark setup](docs/grpc.md#set-up-the-build-environment-with-nix)
+  builds the gRPC frontend for the Python client benchmarks. These compare the
+  Zig and stock Triton servers on the same TensorRT plan and YOLOv8n video pipeline.

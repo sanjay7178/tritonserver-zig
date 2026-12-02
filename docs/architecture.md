@@ -8,10 +8,6 @@ The architectural references are NVIDIA Triton's three repositories:
 | [backend](https://github.com/triton-inference-server/backend#readme) | Model execution plugins and backend-author examples/utilities | `src/backend` |
 | [server](https://github.com/triton-inference-server/server/tree/main/src) | Standalone executable, command-line options, signal handling and frontends | `src/server` |
 
-The same separation is kept within one Zig checkout. The licensed upstream C++
-example remains a reference fixture. Phase 5 adds a separate Zig-native plugin
-and backend-author SDK; core wrappers and the standalone process remain Zig.
-
 ```text
 src/
   root.zig                         Stable public tritonserver_zig exports
@@ -39,6 +35,7 @@ src/
     inference_demo.zig             CPU inference acceptance demo
     scheduler_demo.zig             Proof of Zig aggregation and output partitioning
     scheduler_bench.zig            CPU/GPU workload comparison and JSON reports
+    grpc.zig                       Lifetime of the native gRPC frontend
     signals.zig                    Shutdown requests and handler restoration
   tests/
     unit/                          JSON/metadata and filesystem discovery tests
@@ -48,16 +45,14 @@ tests/fixtures/models/             Batched and non-batched CPU model repositorie
 tools/build/build_demo_backend.sh   Build helper; outputs into ignored .zig-cache
 build.zig                          Module, executable, test, smoke and demo graph
 core/                              Existing upstream C++ submodule/build dependency
-backend/                           Pre-existing upstream C++ checkout/dependency
 ```
 
 ## Upstream provenance
 
 The [symbol-level provenance index](upstream-provenance.md) records pinned
 repositories, source paths, C API contracts, Zig adaptations, regression tests,
-and native build flags. `src/core` wraps the native core; `Repository.scan` is
-an independent filesystem inventory, and `src/server` is a project CLI rather
-than an upstream HTTP/gRPC frontend port.
+and native build flags. The optional [gRPC frontend](grpc.md) builds NVIDIA's
+gRPC implementation against the same Triton core that the Zig server loads.
 
 ## Dependency and ownership boundaries
 
@@ -67,11 +62,8 @@ signals, or backend implementation source. Its metadata/repository code shares
 an internal ownership helper. The backend example compiles independently into a
 shared library that Triton loads at runtime through the C backend ABI.
 
-`src/root.zig` remains the public entrypoint and retains existing public names.
-Neither the root `core/` submodule nor the existing `backend/` checkout is used
-as a destination for Zig implementation files. Tests live under `src/tests` so
-library parser tests stay within Zig's module source root. Root's test block
-imports them; CLI argument tests run separately without linking Triton.
+`src/root.zig` exports the public API and imports the library tests from
+`src/tests`. CLI argument tests run separately without linking Triton.
 
 ## Runtime data flow
 
@@ -86,25 +78,14 @@ imports them; CLI argument tests run separately without linking Triton.
    outlive the server. Signal handlers set a flag; the main thread performs
    server stop/deletion.
 
-Phase 3 request handling lives in `src/core/inference`: typed input copying,
-C asynchronous submission, response allocation, dual-callback completion and
-owned output decoding. The CLI demo consumes these library APIs; no model
-execution code is moved into the CLI. See [inference ownership](inference.md).
-Later network frontends belong in `src/server`. Zig-native plugins and their
-helpers live in `src/backend`; see [backend plugins](backend.md).
+The [inference API](inference.md) copies inputs into request-owned storage,
+submits requests to Triton, and waits for both the response completion and
+request release callbacks before freeing native callback state.
 
-Phase 4 scheduling is an opt-in layer in `src/core/scheduler`. A scheduler pins
-one model/version and validates its configuration. Producers copy tensor views
-into a bounded atomic MPSC queue; one dispatcher groups compatible jobs until
-their sample limit or monotonic deadline. A fixed worker pool creates aggregate
-requests through the existing inference API and partitions outputs into owned
-responses. The scheduler never replaces Triton's backend execution machinery.
-Its managed models disable Triton's native dynamic batching so that the Zig
-layer controls aggregation and its delay. The C++ proof backend remains a test
-fixture; the Zig-native plugin has its own integration coverage.
-
-Shutdown closes admission, accounts for producers already submitting, flushes
-partial batches, and joins dispatcher/workers after accepted operations finish.
-Future contexts and their results have independent storage and remain usable
-after scheduler destruction. See [scheduler usage and benchmarking](scheduler.md)
-for configuration, ownership, optional GPU experiments and performance limits.
+The [software scheduler](scheduler.md) accepts concurrent submissions into a
+bounded queue for one model version. A dispatcher groups compatible requests
+until the batch fills or its deadline expires. Workers submit the combined
+request through the inference API and split its outputs by caller. Managed
+models disable Triton's native dynamic batching. Shutdown closes admission,
+drains accepted work, and joins the workers. Callers can still read completed
+results after the scheduler is destroyed.

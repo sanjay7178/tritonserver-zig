@@ -1,4 +1,4 @@
-# Phase 4: software batching and scheduling
+# Software batching and scheduling
 
 The scheduler sits above the embedded Triton C API. Concurrent callers submit
 small requests to a bounded queue; worker threads combine compatible inputs
@@ -7,18 +7,10 @@ split its output into independently owned responses. Coalescing requires a
 batching model that returns one output sample for each input sample. Nonbatching
 models can use the worker queue with a batch cap of 1 and are dispatched alone.
 
-This implements the Phase 4 scheduling mechanism. CPU fixtures verify batching,
-result routing, errors and shutdown. The roadmap's performance target also
-requires improved throughput and measured GPU utilization above 80 percent.
-CPU tests cannot establish that target. The optional hardware experiments below
-record CUDA provenance, numerical checks and measurements for synthetic models.
-
 ## Upstream comparison
 
-This scheduler adds grouping above the pinned Triton C API. Admitted models
-have native aggregation disabled. Triton still owns native scheduling,
-dispatch, and backend execution. Compare behavior at these boundaries when
-updating the upstream pins.
+Admitted models disable native aggregation. Triton handles dispatch and backend
+execution after the Zig scheduler submits a batch through the C API.
 
 | Zig symbols | Upstream reference and relationship |
 | --- | --- |
@@ -169,26 +161,18 @@ from measured counters and latency samples. The baseline runs first; repeated
 runs and alternating order in an external harness help assess thermal and
 ordering effects for serious performance comparisons.
 
-One JSON report is written to stdout. Triton and diagnostic logs use stderr.
-The report identifies `implementation: "zig_scheduler"` and
-`comparison: "batch1_vs_batched"` because both cases run the Zig scheduler.
-The fixture build scripts invoke C++ independently without explicit
-optimization flags. Zig's `-Doptimize=ReleaseFast` applies to Zig code.
-Record the native compiler and optimization flags before comparing this
-implementation against native batching.
-It contains completed requests/samples, samples per second, end-to-end
-nearest-rank latency p50/p95/p99 in microseconds, mean queue latency, dispatch
-count, mean dispatched batch size, and the batched/baseline throughput ratio.
-End-to-end latency starts before submission and includes validation/copies,
-queueing, native inference and response creation. Queue latency uses the
-scheduler's aggregate enqueue-to-worker-dispatch time per accepted request;
-it excludes inference. These scopes must not be compared as equivalent timers.
+The benchmark writes JSON to stdout and logs to stderr. Both cases use the Zig
+scheduler (`implementation: "zig_scheduler"`, `comparison: "batch1_vs_batched"`).
+The report gives completed requests and samples, samples per second, dispatch
+count, mean batch size and the ratio of batched to baseline throughput.
+End-to-end p50/p95/p99 uses nearest-rank percentiles and includes submission,
+copies, queueing, inference and response creation. Mean queue latency covers only enqueue through dispatch
+to a worker. All latencies are in microseconds.
 
-`throughput_improved` is an observation from that run, not a test assertion.
-A small pass-through CPU model can be slower with batching: copying, queueing,
-allocation and delay may dominate its work. CI checks successful execution and
-valid results; it does not assert a speedup. Short smoke runs are particularly
-unsuitable for performance claims.
+A small CPU pass-through model may spend more time copying and waiting for a
+batch than it saves in inference. CI checks successful execution and results.
+If you compare against native batching, record native compiler and optimization
+flags. The fixture scripts compile C++ separately from the ReleaseFast Zig code.
 
 Options use separate arguments:
 
@@ -243,102 +227,35 @@ zig build -Doptimize=ReleaseFast -Dtriton-prefix=/path/to/triton/install
   --duration-seconds 30 --warmup-seconds 5 --gpu-index 0
 ```
 
-`--gpu-index` explicitly requests `nvidia-smi` sampling for the selected device
-during each measurement. The benchmark checks availability before starting,
-queries roughly every 200 ms, and reports the arithmetic mean and sample count.
-A missing executable, unsupported query, nonexistent device, nonzero command
-exit or invalid response causes a visible error. Commands have a three-second
-timeout. Device utilization includes other processes and is sampled rather
-than time-weighted; isolate the GPU and retain raw run reports when validating
-performance. GPU sampling itself adds some overhead to both cases.
+`--gpu-index` samples the selected device with `nvidia-smi` about every 200 ms.
+The report includes the arithmetic mean and sample count. A failed query or a
+three-second command timeout ends the run. With sampling disabled, the GPU
+fields are null.
 
-[NVIDIA defines this utilization metric](https://docs.nvidia.com/deploy/nvidia-smi/index.html#utilization)
-as the portion of a trailing sampling window with GPU kernels active. Depending
-on the device, that window spans roughly one-sixth of a second to one second.
-Polling every 200 ms can therefore repeat or overlap hardware sampling windows;
-the first query can include activity preceding measurement. The percentage
-does not measure SM occupancy or prove that the benchmark process used the GPU.
-Desktop graphics and unrelated GPU work also contribute. Do not subtract an
-idle desktop percentage and treat the difference as process utilization.
+GPU utilization measures the fraction of each hardware sampling window during
+which a kernel ran anywhere on the device. The windows span roughly one-sixth
+of a second to one second, so successive polls may overlap and can include
+desktop or other processes. Isolate the device where possible, confirm model
+placement with a backend profile, and check outputs against a reference.
+[NVIDIA utilization definitions](https://docs.nvidia.com/deploy/nvidia-smi/index.html#utilization)
 
-Without GPU sampling, GPU fields and `observed_gpu_thresholds_met` are `null`.
-With sampling, `observed_gpu_thresholds_met` is true only when the measured
-throughput ratio is above 1 and the batched case's measured mean device
-utilization is above 80 percent. This is a device-level observation. It does
-not verify the model's CUDA execution or its numerical outputs.
-
-The legacy `phase4_performance_target_met` field remains `null`, even when both
-observed thresholds pass. `performance_target_qualification_requires` explains
-that a qualified result additionally needs GPU execution provenance and output
-correctness. Record backend/provider placement or a GPU execution profile,
-compare real outputs against a reference using distinct inputs, and repeat
-sufficiently long, representative runs with matched workers and concurrency
-before claiming the roadmap's GPU performance target is met. Keep that evidence
-with the experiment report; this generic benchmark alone does not establish it.
+For each model, compare samples/s and end-to-end latency at matched worker and
+client counts. `observed_gpu_thresholds_met` is true when the throughput ratio
+exceeds 1 and mean batched device utilization exceeds 80%. The underlying values show how large the change was.
 
 ## Optional GPU experiments
 
-Hardware validation on 2026-11-11 used an NVIDIA GeForce RTX 4050 Laptop GPU
-(6,141 MiB VRAM), driver 595.104.02, the installed CUDA 12 runtime/cuBLAS 12,
-and Zig ReleaseFast. `nvidia-smi` reports driver support for CUDA 13.2; that is
-not the toolkit version used by these experiments. No power, clock or fan
-settings were changed.
+Both workloads generate their own weights and use host tensors with a
+`KIND_CPU` backend that runs the computation on the GPU. Each output can be
+checked against the input row mean after the scheduler splits the batch.
 
-Two synthetic dense workloads exercised actual CUDA computation through the
-existing CPU-only Triton core. Their `KIND_CPU` configuration describes host
-tensor transport, while the optional backends explicitly execute on the GPU:
+- The ONNX model uses four MatMul/ReLU layers with shared FP32 8192 × 8192
+  weights. Its provider profile records kernel placement.
+- The cuBLAS model projects 64 inputs to 4096 values, applies 16 dense layers,
+  and reduces to 64 outputs using pedantic FP32 math.
 
-- ONNX Runtime 1.23.2: four MatMul/Relu layers with shared FP32 8192-by-8192
-  weights. ORT profiling recorded all four MatMul and four Relu nodes on
-  `CUDAExecutionProvider`, with CPU fallback and TF32 disabled. Uniform weights
-  make the positive-input reference an independently computable row mean.
-- cuBLAS: FP32 64-to-4096 projection, 16 hidden dense layers, and reduction to
-  64 outputs, using pedantic math. Every CUDA/cuBLAS status is checked; there
-  is no CPU compute fallback. Each output equals its input row's mean.
-
-Numerical checks passed for a single sample, eight distinct one-sample requests
-merged into one batch, and mixed request sizes 1/3/4 merged into one batch.
-Both output shapes and every returned value were checked after Zig partitioned
-the results. The ONNX profile and these distinct-output checks provide evidence
-separate from device utilization.
-
-Each measured case used one scheduler worker and one model instance, three
-seconds of warmup and 15 seconds of measurement per baseline/batched case.
-The baseline used batch limit 1/wait 0; the batched case used a 5 ms window.
-Workers, concurrency, model and input workload matched within each row.
-
-The [archived measurements and CUDA/correctness evidence](results/phase4-gpu/README.md)
-retain the reports behind this table.
-
-| Workload | Concurrency | Batch limit | Baseline samples/s | Batched samples/s | Ratio | Batched device busy |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| ONNX dense | 16 | 8 | 138.62 | 1,077.39 | 7.77x | 92.97% |
-| ONNX dense | 64 | 32 | 148.82 | 3,431.90 | 23.06x | 73.77% |
-| cuBLAS dense | 16 | 8 | 158.30 | 1,249.75 | 7.89x | 97.16% |
-
-The two batch-eight cases observed the roadmap's throughput and device-busy
-thresholds with accompanying CUDA/numerical evidence. Batch 32 increased
-throughput further while reducing the device-busy percentage. Its concurrency
-also differs, so the rows are not a controlled batch-size-only comparison.
-These results describe these synthetic models, not trained-model accuracy or
-a production performance guarantee.
-
-Desktop graphics shared the device: the pre-test baseline averaged 23.3% busy,
-and process monitoring also recorded compositor activity during inference.
-Baseline always ran first; ordering, temperature and clocks were not controlled.
-A spot reading reached 87 C during cuBLAS testing. GPU polling covers the nominal
-measurement interval while throughput also includes final request draining.
-These effects limit precise comparisons; retain raw reports and repeat on an
-otherwise idle GPU for a controlled performance study.
-
-Generated weights, dependencies, full CUDA profiles and local run artifacts
-remain ignored under `.zig-cache/gpu-experiment`. A small sanitized
-[evidence bundle](results/phase4-gpu/README.md) retains measured JSON reports,
-correctness logs and the eight CUDA kernel records; its
-[summary](results/phase4-gpu/summary.json) records the combined qualifications.
-The excluded initial installed-build timing is not part of the table.
-GPU experiments run on the local development host. GitHub CI is CPU-only; it
-does not request a self-hosted runner or execute CUDA workloads.
+The [RTX 4050 measurements](results/phase4-gpu/README.md) include the run
+settings, raw reports, kernel trace and numerical checks.
 
 For the cuBLAS workload, with CUDA development libraries already installed:
 
@@ -357,13 +274,13 @@ zig build scheduler-bench -Doptimize=ReleaseFast -- \
 cuBLAS workload when the server starts; defaults are 4096 and 16. They change
 the workload and must be kept identical within a comparison.
 
-For ONNX, use a Python 3.12 environment with NumPy and `onnxruntime-gpu`. On the
-tested machine this is the existing Miniforge environment. Generator-only ONNX
-dependencies are installed into the ignored experiment directory:
+For ONNX, activate a Python 3.12 environment with NumPy and `onnxruntime-gpu`.
+The setup installs generator-only ONNX dependencies into the ignored experiment
+directory.
 
 ```sh
-"$HOME/miniforge3/bin/python3" tools/experiments/onnx_gpu/setup.py --install-deps
-"$HOME/miniforge3/bin/python3" tools/experiments/onnx_gpu/setup.py --verify-only
+python3 tools/experiments/onnx_gpu/setup.py --install-deps
+python3 tools/experiments/onnx_gpu/setup.py --verify-only
 zig build gpu-verify -Doptimize=ReleaseFast -- \
   --model-repository .zig-cache/gpu-experiment/models \
   --backend-directory core/build/install/backends --model gpu_mlp --width 8192

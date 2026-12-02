@@ -1,7 +1,7 @@
-# Phase 3: request pipeline
+# Inference requests and responses
 
-The milestone is a real request sent to a loaded model, completed through
-Triton's asynchronous C callbacks, and decoded into owned typed output tensors.
+The request API submits typed inputs to a loaded model and returns owned output
+tensors when Triton completes the inference.
 `just infer-demo` verifies this against both CPU models, including a full batch
 of eight samples with shape `[8, 4]`.
 

@@ -1,176 +1,252 @@
 const std = @import("std");
 
-// Although this function looks imperative, it does not perform the build
-// directly and instead it mutates the build graph (`b`) that will be then
-// executed by an external runner. The functions in `std.Build` implement a DSL
-// for defining build steps and express dependencies between them, allowing the
-// build runner to parallelize the build automatically (and the cache system to
-// know when a step doesn't need to be re-run).
 pub fn build(b: *std.Build) void {
-    // Standard target options allow the person running `zig build` to choose
-    // what target to build for. Here we do not override the defaults, which
-    // means any target is allowed, and the default is native. Other options
-    // for restricting supported target set are available.
     const target = b.standardTargetOptions(.{});
-    // Standard optimization options allow the person running `zig build` to select
-    // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
-    // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
-    // It's also possible to define more custom flags to toggle optional features
-    // of this build script using `b.option()`. All defined flags (including
-    // target and optimize options) will be listed when running `zig build --help`
-    // in this directory.
+    const custom_prefix = b.option([]const u8, "triton-prefix", "Triton installation with matching headers, libraries and backend utilities");
+    const triton_prefix = custom_prefix orelse "core/build/install";
+    const prefix_path = if (std.fs.path.isAbsolute(triton_prefix)) triton_prefix else b.root.joinString(b.allocator, triton_prefix) catch @panic("OOM");
+    const grpc = b.option(bool, "grpc", "Enable the native Triton gRPC frontend installed in the Triton prefix") orelse false;
+    const backend_cuda = b.option(bool, "backend-cuda", "Build and test the optional CUDA pass-through backend") orelse false;
+    const cuda_prefix = b.option([]const u8, "cuda-prefix", "CUDA toolkit prefix (include/ and lib/ or lib64/)") orelse "/usr";
 
-    // This creates a module, which represents a collection of source files alongside
-    // some compilation options, such as optimization mode and linked system libraries.
-    // Zig modules are the preferred way of making Zig code available to consumers.
-    // addModule defines a module that we intend to make available for importing
-    // to our consumers. We must give it a name because a Zig package can expose
-    // multiple modules and consumers will need to be able to specify which
-    // module they want to access.
-    const mod = b.addModule("tritonserver_zig", .{
-        // The root source file is the "entry point" of this module. Users of
-        // this module will only be able to access public declarations contained
-        // in this file, which means that if you have declarations that you
-        // intend to expose to consumers that were defined in other files part
-        // of this module, you will have to make sure to re-export them from
-        // the root file.
-        .root_source_file = b.path("src/root.zig"),
-        // Later on we'll use this module as the root module of a test executable
-        // which requires us to specify a target.
+    // This Zig toolchain uses translate-c in place of @cImport. Translate the
+    // upstream header so the entire C API stays available through t.c.
+    const Translator = @import("translate_c").Translator;
+    const translated: Translator = .init(b.dependency("translate_c", .{}), .{
+        .c_source_file = b.path("src/core/bindings/triton.h"),
         .target = target,
+        .optimize = optimize,
     });
+    translated.addIncludePath(if (custom_prefix != null) .{ .cwd_relative = b.pathJoin(&.{ prefix_path, "include" }) } else b.path("core/include"));
 
-    // Here we define an executable. An executable needs to have a root module
-    // which needs to expose a `main` function. While we could add a main function
-    // to the module defined above, it's sometimes preferable to split business
-    // logic and the CLI into two separate modules.
-    //
-    // If your goal is to create a Zig library for others to use, consider if
-    // it might benefit from also exposing a CLI tool. A parser library for a
-    // data serialization format could also bundle a CLI syntax checker, for example.
-    //
-    // If instead your goal is to create an executable, consider if users might
-    // be interested in also being able to embed the core functionality of your
-    // program in their own executable in order to avoid the overhead involved in
-    // subprocessing your CLI tool.
-    //
-    // If neither case applies to you, feel free to delete the declaration you
-    // don't need and to put everything under a single module.
+    const mod = b.addModule("tritonserver_zig", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    mod.addImport("translated", translated.mod);
+    // Link on the bindings module, so consumers and tests inherit the library.
+    mod.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix_path, "lib" }) });
+    mod.addRPath(.{ .cwd_relative = b.pathJoin(&.{ prefix_path, "lib" }) });
+    mod.linkSystemLibrary("tritonserver", .{});
+
+    const cpu_copy = b.createModule(.{
+        .root_source_file = b.path("src/backend/cpu_copy.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "tritonserver_zig", .module = mod }},
+    });
+    const plugin = addBackend(b, mod, cpu_copy, target, optimize, "zig_passthrough");
+    const execute_only = b.addLibrary(.{
+        .name = "phase5_execute_only",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/fixtures/backends/phase5_execute_only.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "tritonserver_zig", .module = mod }},
+        }),
+    });
+    const loader_fixture = b.addUpdateSourceFiles();
+    loader_fixture.addCopyFileToSource(execute_only.getEmittedBin(), ".zig-cache/phase5/execute_only.so");
+    const backend_step = b.step("backend", "Build and install the Zig-native CPU pass-through backend");
+    backend_step.dependOn(plugin);
+
+    if (backend_cuda) {
+        const cuda: Translator = .init(b.dependency("translate_c", .{}), .{
+            .name = "cuda",
+            .c_source_file = .{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "include/cuda_runtime_api.h" }) },
+            .target = target,
+            .optimize = optimize,
+        });
+        cuda.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "include" }) });
+        const cuda_copy = b.addModule("triton_backend_cuda", .{
+            .root_source_file = b.path("src/backend/cuda.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{ .{ .name = "tritonserver_zig", .module = mod }, .{ .name = "cuda_c", .module = cuda.mod } },
+        });
+        cuda_copy.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "lib64" }) });
+        cuda_copy.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "lib" }) });
+        cuda_copy.addRPath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "lib64" }) });
+        cuda_copy.addRPath(.{ .cwd_relative = b.pathJoin(&.{ cuda_prefix, "lib" }) });
+        cuda_copy.linkSystemLibrary("cudart", .{});
+        const cuda_plugin = addBackend(b, mod, cuda_copy, target, optimize, "zig_passthrough_cuda");
+        const cuda_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tests/integration/backend_cuda_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{ .{ .name = "tritonserver_zig", .module = mod }, .{ .name = "backend_cuda", .module = cuda_copy }, .{ .name = "cuda_c", .module = cuda.mod } },
+        }) });
+        const run_cuda = b.addRunArtifact(cuda_tests);
+        run_cuda.step.dependOn(cuda_plugin);
+        b.step("backend-cuda-test", "Verify real CPU/pinned/device tensor buffers on the local GPU").dependOn(&run_cuda.step);
+    }
+
     const exe = b.addExecutable(.{
         .name = "tritonserver_zig",
         .root_module = b.createModule(.{
-            // b.createModule defines a new module just like b.addModule but,
-            // unlike b.addModule, it does not expose the module to consumers of
-            // this package, which is why in this case we don't have to give it a name.
-            .root_source_file = b.path("src/main.zig"),
-            // Target and optimization levels must be explicitly wired in when
-            // defining an executable or library (in the root module), and you
-            // can also hardcode a specific target for an executable or library
-            // definition if desireable (e.g. firmware for embedded devices).
+            .root_source_file = b.path("src/server/main.zig"),
             .target = target,
             .optimize = optimize,
-            // List of modules available for import in source files part of the
-            // root module.
-            .imports = &.{
-                // Here "tritonserver_zig" is the name you will use in your source code to
-                // import this module (e.g. `@import("tritonserver_zig")`). The name is
-                // repeated because you are allowed to rename your imports, which
-                // can be extremely useful in case of collisions (which can happen
-                // importing modules from different packages).
-                .{ .name = "tritonserver_zig", .module = mod },
-            },
+            .imports = &.{.{ .name = "tritonserver_zig", .module = mod }},
         }),
     });
-
-    // This declares intent for the executable to be installed into the
-    // install prefix when running `zig build` (i.e. when executing the default
-    // step). By default the install prefix is `zig-out/` but can be overridden
-    // by passing `--prefix` or `-p`.
+    const server_build_options = b.addOptions();
+    server_build_options.addOption(bool, "grpc", grpc);
+    exe.root_module.addOptions("server_build_options", server_build_options);
+    if (grpc) exe.root_module.linkSystemLibrary("tritonzig_grpc", .{ .use_pkg_config = .no });
     b.installArtifact(exe);
 
-    // This creates a top level step. Top level steps have a name and can be
-    // invoked by name when running `zig build` (e.g. `zig build run`).
-    // This will evaluate the `run` step rather than the default step.
-    // For a top level step to actually do something, it must depend on other
-    // steps (e.g. a Run step, as we will see in a moment).
-    const run_step = b.step("run", "Run the app");
-
-    // This creates a RunArtifact step in the build graph. A RunArtifact step
-    // invokes an executable compiled by Zig. Steps will only be executed by the
-    // runner if invoked directly by the user (in the case of top level steps)
-    // or if another step depends on it, so it's up to you to define when and
-    // how this Run step will be executed. In our case we want to run it when
-    // the user runs `zig build run`, so we create a dependency link.
     const run_cmd = b.addRunArtifact(exe);
-    run_step.dependOn(&run_cmd.step);
-
-    // By making the run step depend on the default step, it will be run from the
-    // installation directory rather than directly from within the cache directory.
     run_cmd.step.dependOn(b.getInstallStep());
-
-    // This allows the user to pass arguments to the application in the build
-    // command itself, like this: `zig build run -- arg1 arg2 etc`
     run_cmd.addPassthruArgs();
+    b.step("run", "Run the starter until SIGINT or SIGTERM").dependOn(&run_cmd.step);
 
-    // Creates an executable that will run `test` blocks from the provided module.
-    // Here `mod` needs to define a target, which is why earlier we made sure to
-    // set the releative field.
-    const mod_tests = b.addTest(.{
-        .root_module = mod,
+    const smoke_cmd = b.addRunArtifact(exe);
+    smoke_cmd.addArg("--once");
+    b.step("smoke", "Start Triton, check liveness, stop and release resources").dependOn(&smoke_cmd.step);
+
+    const demo_backend = b.addSystemCommand(&.{ "sh", "tools/build/build_demo_backend.sh" });
+    demo_backend.setEnvironmentVariable("TRITON_INSTALL_DIR", prefix_path);
+    b.step("demo-backend", "Build the upstream minimal CPU backend").dependOn(&demo_backend.step);
+    const demo_cmd = b.addRunArtifact(exe);
+    demo_cmd.step.dependOn(&demo_backend.step);
+    demo_cmd.addArgs(&.{ "--once", "--list-models", "--model-repository", "tests/fixtures/models", "--backend-directory", ".zig-cache/phase2/backends" });
+    b.step("demo", "Load CPU models and print tensor metadata and batch limits").dependOn(&demo_cmd.step);
+
+    const infer_cmd = b.addRunArtifact(exe);
+    infer_cmd.step.dependOn(&demo_backend.step);
+    infer_cmd.addArgs(&.{ "--once", "--infer-demo", "--model-repository", "tests/fixtures/models", "--backend-directory", ".zig-cache/phase2/backends" });
+    b.step("infer-demo", "Run real inference and verify typed CPU outputs").dependOn(&infer_cmd.step);
+
+    const backend_demo = b.addExecutable(.{
+        .name = "backend-demo",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/server/backend_demo.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "tritonserver_zig", .module = mod }},
+        }),
     });
+    const run_backend = b.addRunArtifact(backend_demo);
+    run_backend.step.dependOn(plugin);
+    b.step("backend-demo", "Load the Zig backend in Triton and verify pass-through inference").dependOn(&run_backend.step);
 
-    // A run step that will run the test executable.
+    const scheduler_backend = b.addSystemCommand(&.{ "sh", "tools/build/build_scheduler_backend.sh" });
+    scheduler_backend.setEnvironmentVariable("TRITON_INSTALL_DIR", prefix_path);
+    b.step("scheduler-backend", "Build the instrumented CPU batching backend").dependOn(&scheduler_backend.step);
+    for ([_][]const u8{ "scheduler-demo", "scheduler-bench" }) |name| {
+        const scheduler_exe = b.addExecutable(.{
+            .name = name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(if (std.mem.eql(u8, name, "scheduler-demo")) "src/server/scheduler_demo.zig" else "src/server/scheduler_bench.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "tritonserver_zig", .module = mod }},
+            }),
+        });
+        b.installArtifact(scheduler_exe);
+        const command = b.addRunArtifact(scheduler_exe);
+        command.step.dependOn(&scheduler_backend.step);
+        command.addPassthruArgs();
+        b.step(name, if (std.mem.eql(u8, name, "scheduler-demo")) "Verify Zig request merging and output splitting" else "Compare single-request and dynamically batched inference").dependOn(&command.step);
+    }
+
+    // Optional hardware experiment, outside the default build and CI.
+    const gpu_verify = b.addExecutable(.{
+        .name = "gpu-verify",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/experiments/gpu_batch/verify.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "tritonserver_zig", .module = mod }},
+        }),
+    });
+    const gpu_verify_cmd = b.addRunArtifact(gpu_verify);
+    gpu_verify_cmd.addPassthruArgs();
+    b.step("gpu-verify", "Check GPU experiment outputs and Zig batch partitioning").dependOn(&gpu_verify_cmd.step);
+
+    const tensorrt_test = b.step("tensorrt-test", "Run the manual Zig TensorRT tests on a Linux GPU");
+    const tensorrt_test_artifacts = b.option([]const u8, "tensorrt-test-artifacts", "TensorRT GPU test plans and FP32 references");
+    if (tensorrt_test_artifacts) |artifacts| {
+        const options = b.addOptions();
+        options.addOption([]const u8, "artifacts", artifacts);
+        options.addOption([]const u8, "backends", b.pathJoin(&.{ prefix_path, "backends" }));
+        const tests = b.addTest(.{
+            .name = "tensorrt-test",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/tests/integration/tensorrt_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "tritonserver_zig", .module = mod }},
+            }),
+        });
+        tests.root_module.addOptions("tensorrt_test_options", options);
+        tests.root_module.linkSystemLibrary("dl", .{});
+        // The loaded TensorRT backend must resolve the test's replay probe.
+        tests.rdynamic = true;
+        tensorrt_test.dependOn(&b.addRunArtifact(tests).step);
+    } else {
+        tensorrt_test.dependOn(&b.addFail("pass -Dtensorrt-test-artifacts with the GPU model repositories and FP32 reference inputs").step);
+    }
+
+    const tensorrt_bench = b.addExecutable(.{
+        .name = "tensorrt-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/experiments/tensorrt_graphs/client.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "tritonserver_zig", .module = mod }},
+        }),
+    });
+    const install_tensorrt_bench = b.addInstallArtifact(tensorrt_bench, .{});
+    b.step("tensorrt-bench", "Build the embedded TensorRT experiment client").dependOn(&install_tensorrt_bench.step);
+
+    const test_step = b.step("test", "Test bindings, server wrappers and real CPU models");
+    const mod_tests = b.addTest(.{ .root_module = mod });
     const run_mod_tests = b.addRunArtifact(mod_tests);
-
-    // Creates an executable that will run `test` blocks from the executable's
-    // root module. Note that test executables only test one module at a time,
-    // hence why we have to create two separate ones.
-    const exe_tests = b.addTest(.{
-        .root_module = exe.root_module,
-    });
-
-    // A run step that will run the second test executable.
-    const run_exe_tests = b.addRunArtifact(exe_tests);
-
-    // A top level step for running all tests. dependOn can be called multiple
-    // times and since the two run steps do not depend on one another, this will
-    // make the two of them run in parallel.
-    const test_step = b.step("test", "Run tests");
+    run_mod_tests.step.dependOn(&demo_backend.step);
+    run_mod_tests.step.dependOn(&scheduler_backend.step);
+    run_mod_tests.step.dependOn(plugin);
+    run_mod_tests.step.dependOn(&loader_fixture.step);
     test_step.dependOn(&run_mod_tests.step);
-    test_step.dependOn(&run_exe_tests.step);
-
-    // Just like flags, top level steps are also listed in the `--help` menu.
-    //
-    // The Zig build system is entirely implemented in userland, which means
-    // that it cannot hook into private compiler APIs. All compilation work
-    // orchestrated by the build system will result in other Zig compiler
-    // subcommands being invoked with the right flags defined. You can observe
-    // these invocations when one fails (or you pass a flag to increase
-    // verbosity) to validate assumptions and diagnose problems.
-    //
-    // Lastly, the Zig build system is relatively simple and self-contained,
-    // and reading its source code will allow you to master it.
-
-    // An abstraction to make using translate-c as simple as possible.
-    const Translator = @import("translate_c").Translator;
-    
-    const translate_c = b.dependency("translate_c", .{});
-    
-    const t: Translator = .init(translate_c, .{
-        .c_source_file = b.path("core/include/triton/core/tritonserver.h"),
+    const exe_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/server/command_line.zig"),
         .target = target,
-        // This is the optimization mode of the C code being translated and
-        // the resulting Zig code.
         .optimize = optimize,
-        // more options go here (see below)
-    });
-    // If you want, you can now call methods on `Translator` to add include paths (etc).
-    
-    // Depend on the translated C code as a Zig module.
-    mod.addImport("translated", t.mod);
+    }) });
+    test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+}
 
-    exe.root_module.addLibraryPath(b.path("core/build/install/lib"));
-    exe.root_module.addRPath(b.path("core/build/install/lib"));
-    exe.root_module.linkSystemLibrary("tritonserver", .{});
+fn addBackend(b: *std.Build, bindings: *std.Build.Module, copy_engine: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, name: []const u8) *std.Build.Step {
+    const lib = b.addLibrary(.{
+        .name = b.fmt("triton_{s}", .{name}),
+        .linkage = .dynamic,
+        // Keep the validated LLVM/LLD path for strict linking and the export map.
+        // The pinned self-hosted Debug path can also export UBSan helpers.
+        // Recheck exports and the resolve-only loader on upgrades.
+        .use_llvm = true,
+        .use_lld = true,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/backend/examples/zig_passthrough.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .pic = true,
+            .imports = &.{ .{ .name = "tritonserver_zig", .module = bindings }, .{ .name = "copy_engine", .module = copy_engine } },
+        }),
+    });
+    lib.setVersionScript(b.path("src/backend/exports.map"));
+    lib.linker_allow_shlib_undefined = false;
+    const install = b.addInstallFile(lib.getEmittedBin(), b.fmt("backends/{s}/libtriton_{s}.so", .{ name, name }));
+    b.getInstallStep().dependOn(&install.step);
+    // Match the existing integration fixtures without relying on compiler cache hashes.
+    const fixtures = b.addUpdateSourceFiles();
+    fixtures.addCopyFileToSource(lib.getEmittedBin(), b.fmt(".zig-cache/phase5/backends/{s}/libtriton_{s}.so", .{ name, name }));
+    fixtures.step.dependOn(&install.step);
+    return &fixtures.step;
 }

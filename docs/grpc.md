@@ -47,61 +47,39 @@ python tests/integration/grpc_native.py \
 The check exercises NVIDIA's client, the passthrough tensor, port collision,
 SIGTERM during inference, and the loaded Triton core path on Linux.
 
-## Set up the build environment with Pixi
+## Set up the build environment with Nix
 
-On Ubuntu x86-64, use Pixi 0.63.2 or newer, `dpkg-deb`, and a host NVIDIA driver
-compatible with CUDA 13.2. From the repository root, open the locked environment
-for the C/C++ compiler, CMake, Ninja, `uv`, and FFmpeg.
-
-```sh
-pixi shell --locked
-```
-
-In the Pixi shell, download the repository's pinned Zig toolchain and extract
-the `libb64` development package into the checkout.
+On x86-64 Linux, install Nix with flakes enabled and a host NVIDIA driver
+that supports CUDA 13.2. From the repository root, enter the locked shell:
 
 ```sh
-mkdir -p .deps
-zig_archive=zig-x86_64-linux-0.17.0-dev.1936+5a625d5f3.tar.xz
-curl --fail --location -o ".deps/$zig_archive" "https://zig.squirl.dev/$zig_archive" &&
-    printf '%s  %s\n' 38620c06ca57b175f7dab8f65c8001f9a67b0ff1987c344d4e64ccb72b57174f \
-        ".deps/$zig_archive" | sha256sum --check &&
-    tar -xf ".deps/$zig_archive" -C .deps
-export PATH="$PWD/.deps/${zig_archive%.tar.xz}:$PATH"
-zig version
-
-b64_archive=.deps/libb64-dev_1.2-5_amd64.deb
-curl --fail --location -o "$b64_archive" \
-    https://archive.ubuntu.com/ubuntu/pool/universe/libb/libb64/libb64-dev_1.2-5_amd64.deb &&
-    printf '%s  %s\n' 410e036ad4e4ba12792c974dcabb0449f85ca6d5905626e5560542cdd87f163b \
-        "$b64_archive" | sha256sum --check &&
-    dpkg-deb -x "$b64_archive" .deps/libb64
-export CMAKE_INCLUDE_PATH="$PWD/.deps/libb64/usr/include${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
-export CMAKE_LIBRARY_PATH="$PWD/.deps/libb64/usr/lib/x86_64-linux-gnu${CMAKE_LIBRARY_PATH:+:$CMAKE_LIBRARY_PATH}"
+nix develop
+zig version    # 0.17.0-dev.1936+5a625d5f3
+nvidia-smi -L
 ```
 
-Install the pinned NVIDIA runtime, build the Zig server, and extract the
-matching stock server once per host. The runtime setup creates the Python
-environment used by the benchmarks. In a later shell, source its `env.sh`
-again to use the installed runtime.
-Restrict `pkg-config` to the Pixi environment during the native build so gRPC
-discovers libraries from the same environment as the compiler. The dedicated
-build cache keeps the Pixi objects separate from builds using a host compiler.
-The explicit Zig target selects its bundled glibc support at the same 2.28
-baseline as the Pixi C/C++ sysroot.
+The shell supplies the pinned Zig compiler, C/C++ toolchain, gRPC build
+dependencies, Python 3.12, uv, FFmpeg and FFprobe. Install the GPU runtime
+once into an empty directory. In subsequent shells, source the generated
+environment file to reuse it.
 
 ```sh
 tools/experiments/tensorrt_graphs/setup.sh "$PWD/.deps/tensorrt-graphs"
 source .deps/tensorrt-graphs/env.sh
+```
 
-PKG_CONFIG_PATH= \
-    PKG_CONFIG_LIBDIR="$CONDA_PREFIX/lib/pkgconfig:$CONDA_PREFIX/share/pkgconfig" \
-    TRITON_GRPC_CACHE="$PWD/.deps/native-grpc-pixi" \
+Build the gRPC bridge in a separate cache so CMake picks up the Nix toolchain.
+Link Zig against the same runtime, then extract the stock executable from
+the NVIDIA archive. Both executables use the shell's glibc loader.
+
+```sh
+TRITON_GRPC_CACHE="$PWD/.deps/native-grpc-nix" \
     tools/build/build_grpc_frontend.sh "$TRT_PREFIX" gpu
-zig build -Dgrpc=true -Dtarget=x86_64-linux-gnu.2.28 \
-    -Dtriton-prefix="$TRT_PREFIX" -Doptimize=ReleaseSafe
-unzip -j "${TRITON_DOWNLOAD_CACHE:-.deps/tensorrt-graphs/downloads}/tritonserver.zip" \
+zig build -Dgrpc=true -Dtarget="x86_64-linux-gnu.$TRITON_NIX_GLIBC" \
+    -Ddynamic-linker="$TRITON_NIX_LOADER" -Dtriton-prefix="$TRT_PREFIX" -Doptimize=ReleaseSafe
+unzip -jo "${TRITON_DOWNLOAD_CACHE:-.deps/tensorrt-graphs/downloads}/tritonserver.zip" \
     tritonserver/bin/tritonserver -d .deps/stock
+patchelf --set-interpreter "$TRITON_NIX_LOADER" .deps/stock/tritonserver
 ```
 
 ## Benchmark TensorRT over loopback
@@ -138,8 +116,7 @@ The generated plans and references can also be passed to the
 ### Benchmark a YOLO video pipeline
 
 Use the same GPU build, stock server, and `gpu` and `run` variables shown above.
-Pixi supplies FFmpeg and FFprobe. Add the video dependencies to the benchmark's
-Python environment.
+Add the video dependencies to the benchmark's Python environment.
 
 ```sh
 uv pip install --python "$TRT_PYTHON" 'tritonclient[grpc]==2.69.0' \
